@@ -2,13 +2,16 @@ from pathlib import Path
 from typing import List, Optional, Any, Dict
 import pandas as pd
 import requests
+import logging
 
-BASE_URL = "https://api.fda.gov/drug/event.json"
-DATA_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
-# DATA_DIR is the directory where raw data will be stored, two parent folders up from this file
+from src.config import DATA_DIR, get_openfda_api_key
+from src.openfda_client import fetch_all_records
+
+logging.basicConfig(level=logging.INFO, format= "%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S",)
+logger=logging.getLogger(__name__)
 
 def build_query(generic_name:str, brand_name:str) -> str:
-    gen = generic_name.upper().strip() # Converts generic name to uppercase and removes leading/trailing whitespace
+    gen = generic_name.upper().strip() 
     brand = brand_name.upper().strip()
     query_parts = [
         f'patient.drug.openfda.generic_name.exact:"{gen}"',
@@ -16,52 +19,40 @@ def build_query(generic_name:str, brand_name:str) -> str:
         f'patient.drug.medicinalproduct.exact:"{gen}"',
         f'patient.drug.medicinalproduct.exact:"{brand}"',
     ]
-    return f"({' + '.join(query_parts)})"
-# Builds a query string for the FDA API based on generic and brand names inputted by user
-
-def fetch_data(query: str, limit: int = 1000, skip: int = 0) -> List[Dict[str, Any]]:
-    param = {"search": query, "limit": min(limit, 1000), "skip": skip}
-    try:
-        response = requests.get(BASE_URL, params=param, timeout=15)
-        # Sends a GET request to the FDA API with the specified query and pagination parameters
-        if response.status_code == 404:
-            return []
-        response.raise_for_status()
-        # Raises an exception if the response status code indicates an error
-        payload = response.json()
-        return payload.get("results", [])
-    # Returns the list of results from the API response after parsing the JSON payload into python-readable format
-    except requests.exceptions.RequestException as e:
-        print(f"Request failed: {e}")
-        # Prints an error message and re-raises the exception
-        raise
+    return f"({' OR '.join(query_parts)})"
 
 def age_normalization(age_val: Optional[str], unit_code: Optional[str]) -> Optional[float]:
     if not age_val:
         return None
     try:
         age = float(age_val)
-        #801=years, 802=months, 803=weeks, 804=days
-        if unit_code == "801" or unit_code is None:
-            return age
-        if unit_code == "802":
-            return round(age / 12.0, 2)
-        if unit_code == "803":
-            return round(age / 52.14, 2)
-        if unit_code == "804":
-            return round(age / 364.25, 2)
-        #rounds and return the age in years based on the unit code
+        if unit_code == "800": #decades
+            norm_age = round(age * 10.0, 2)
+        elif unit_code == "801": #years
+            norm_age =  age
+        elif unit_code == "802": #months
+            norm_age =  round(age / 12.0, 2)
+        elif unit_code == "803": #weeks
+            norm_age =  round(age / 52.14, 2)
+        elif unit_code == "804": #days
+            norm_age = round(age / 365.25, 2)
+        elif unit_code == "805": #hours
+            norm_age =  round(age / 8766.0, 2)
+        else:
+            return None
+        if norm_age < 0 or norm_age > 120:
+                return None
+        else:
+            return norm_age
     except ValueError:
         return None
-    # Returns None if the age value cannot be converted to a float
 
 def parse_records(raw_records: List[Dict[str, Any]], target_generic: str, target_brand: str) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = []
     sex_map = {"1": "Male", "2": "Female", "0": "Unknown"}
     for record in raw_records:
-        # Extracts the safety report ID, receive date, and seriousness status
         report_id = record.get("safetyreportid")
-        receive_date = record.get("recievedate")
+        receive_date = record.get("receivedate")
         is_serious = True if record.get("serious") == "1" else False
 
         patient = record.get("patient", {})
@@ -69,7 +60,6 @@ def parse_records(raw_records: List[Dict[str, Any]], target_generic: str, target
         age_unit = patient.get("patientonsetageunit")
         patient_age = age_normalization(raw_age, age_unit)
         patient_sex = sex_map.get(patient.get("patientsex", ""), "Unknown")
-        # Extracts the patient's age and sex from the patient data
         drugs = patient.get("drug", [])
         is_suspect = False
         reported_drug_names = None
@@ -80,13 +70,11 @@ def parse_records(raw_records: List[Dict[str, Any]], target_generic: str, target
             openfda_dict = drug.get("openfda", {})
             generic_list = [g.upper() for g in openfda_dict.get("generic_name", [])]
             brand_list = [b.upper() for b in openfda_dict.get("brand_name", [])]
-            # Checks if the target generic matches the drug's generic name or medicinal product name
-            if (target_generic.upper() in generic_list or target_generic.upper() in med_name or target_brand.upper() in med_name or target_brand.upper() in generic_list):
+            if (target_generic.upper() in generic_list or target_generic.upper() in med_name or target_brand.upper() in med_name or target_brand.upper() in brand_list):
                 reported_drug_names = med_name
                 if char_code == "1":
                     is_suspect = True
                     break
-                # Stops checking drugs once a suspect drug is found
         if not is_suspect:
             continue
 
@@ -104,7 +92,6 @@ def parse_records(raw_records: List[Dict[str, Any]], target_generic: str, target
                     "standard_generic": target_generic,
                     "adverse_event_pt": reaction_name.upper().strip()
                 })
-                # Adds each reaction to the results for the suspect drug report
     return pd.DataFrame(rows)
 
 def get_drug_data(generic_name: str, brand_name: str, max_records: int = 1000, force_refresh: bool = False) -> pd.DataFrame:
@@ -114,9 +101,10 @@ def get_drug_data(generic_name: str, brand_name: str, max_records: int = 1000, f
         print(f"[Cache] Loading cached data from {cache_file.name}")
         return pd.read_parquet(cache_file)
 
-    print(f"[API] Querying openFFDA for {generic_name} ({brand_name}) . . . ")
+    print(f"[API] Querying openFDA for {generic_name} ({brand_name}) . . . ")
     query = build_query(generic_name, brand_name)
-    raw_results = fetch_data(query, limit = max_records)
+    api_key = get_openfda_api_key()
+    raw_results = fetch_all_records(query, max_records = max_records, api_key = api_key)
     if not raw_results:
         print(f"[Warning!] No records returned for {generic_name}. Returning empty DataFrame.")
         return pd.DataFrame()
@@ -131,7 +119,9 @@ def get_drug_data(generic_name: str, brand_name: str, max_records: int = 1000, f
 if __name__ == "__main__":
     generic = input("Enter drug generic name: ").strip()
     brand = input("Enter drug brand name: ").strip()
-    df = get_drug_data(generic, brand, 1000, True)
+    raw_limit = input("Max raw reports to fetch (default 1000): ").strip()
+    max_records = int(raw_limit) if raw_limit.isdigit() else 1000
+    df = get_drug_data(generic, brand, max_records, True)
     if df.empty:
         print("\n No suspect drug found.")
     else:
